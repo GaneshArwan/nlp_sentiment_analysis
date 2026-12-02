@@ -10,7 +10,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy files safely
 COPY src/ ./src/
 # By copying app.py alongside the optional JSONs, the COPY command will never fail
-COPY app.py baseline_metrics.json* lda_topics.json* transformer_metrics.json* accuracy_chart.png* class_metrics_chart.png* ./
+COPY app.py baseline_metrics.json* lda_topics.json* transformer_metrics.json* evaluation_stats.json* lr_model.json* report.pdf* ./
+COPY .streamlit/ ./.streamlit/
 
 # Change ownership and switch to non-root user
 RUN chown -R appuser:appuser /home/appuser/app

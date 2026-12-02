@@ -73,6 +73,9 @@ data/
 !baseline_metrics.json
 !transformer_metrics.json
 !lda_topics.json
+!evaluation_stats.json
+!test_predictions.json
+!lr_model.json
 *.sqlite3
 
 # Models

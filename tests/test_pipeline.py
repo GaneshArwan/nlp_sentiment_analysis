@@ -34,6 +34,8 @@ for _opt_mod in ("datasets", "torch", "transformers", "evaluate"):
 
 import baseline_models  # noqa: E402
 import data_loader  # noqa: E402
+import evaluation_stats  # noqa: E402
+import lr_inference  # noqa: E402
 import report_generator  # noqa: E402
 import transformer_finetune  # noqa: E402
 
@@ -563,7 +565,7 @@ class TestConfigValidationAndReportBounds:
 
         # Assert
         assert config.model_name == "distilbert-base-uncased"
-        assert config.epochs == 1
+        assert config.epochs == 3
         assert config.batch_size == 8
         assert config.seed == 42
 
@@ -670,4 +672,326 @@ class TestConfigValidationAndReportBounds:
         # Assert
         assert (tmp_path / "accuracy_chart.png").exists()
         assert (tmp_path / "class_metrics_chart.png").exists()
+        assert (tmp_path / "report.pdf").exists()
+
+
+# ---------------------------------------------------------------------------
+# Evaluation statistics
+# ---------------------------------------------------------------------------
+
+def _synthetic_predictions(n: int = 120, seed: int = 7) -> Dict[str, Any]:
+    """Deterministic labels and probabilities for three models of differing quality."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    y = np.array([0, 1] * (n // 2))
+    signal = (y * 2 - 1).astype(float)
+    models = {}
+    for name, strength in (("lr", 0.8), ("nb", 0.5), ("distilbert", 1.6)):
+        logits = strength * signal + rng.normal(0.0, 1.0, size=n)
+        models[name] = {"p_pos": (1.0 / (1.0 + np.exp(-logits))).round(6).tolist()}
+    return {"y_true": y.tolist(), "models": models}
+
+
+class TestEvaluationStats:
+    """Unit tests for src/evaluation_stats.py."""
+
+    def test_wilson_interval_known_proportion_matches_reference(self) -> None:
+        """Verify the Wilson interval for 90/100 matches the closed-form value."""
+        # Arrange / Act
+        low, high = evaluation_stats.wilson_interval(90, 100)
+
+        # Assert
+        assert low == pytest.approx(0.8257, abs=1e-3)
+        assert high == pytest.approx(0.9449, abs=1e-3)
+
+    @pytest.mark.parametrize(
+        ("a_only", "b_only", "expected"),
+        [(10, 0, 0.001953), (5, 5, 1.0), (0, 0, 1.0)],
+    )
+    def test_mcnemar_exact_discordant_counts_return_expected_p_value(
+        self, a_only: int, b_only: int, expected: float
+    ) -> None:
+        """Verify McNemar's exact test on constructed discordant pairs."""
+        # Arrange
+        import numpy as np
+
+        correct_a = np.array([True] * a_only + [False] * b_only + [True] * 3)
+        correct_b = np.array([False] * a_only + [True] * b_only + [True] * 3)
+
+        # Act
+        result = evaluation_stats.mcnemar_exact(correct_a, correct_b)
+
+        # Assert
+        assert result["p_value"] == pytest.approx(expected, abs=1e-6)
+        assert result["a_only_correct"] == a_only
+        assert result["b_only_correct"] == b_only
+
+    def test_macro_scores_match_sklearn_on_random_predictions(self) -> None:
+        """Verify vectorised macro metrics equal scikit-learn's implementation."""
+        # Arrange
+        import numpy as np
+        from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score
+
+        rng = np.random.default_rng(3)
+        y_true = rng.integers(0, 2, 300)
+        y_pred = np.where(rng.random(300) < 0.8, y_true, 1 - y_true)
+
+        # Act
+        scores = evaluation_stats.macro_scores(*evaluation_stats._counts(y_true, y_pred))
+
+        # Assert
+        assert float(scores["accuracy"]) == pytest.approx(accuracy_score(y_true, y_pred))
+        assert float(scores["macro_f1"]) == pytest.approx(f1_score(y_true, y_pred, average="macro"))
+        assert float(scores["macro_precision"]) == pytest.approx(precision_score(y_true, y_pred, average="macro"))
+        assert float(scores["macro_recall"]) == pytest.approx(recall_score(y_true, y_pred, average="macro"))
+
+    def test_calibration_confident_correct_predictions_have_zero_error(self) -> None:
+        """Verify Brier and ECE are zero when every prediction is correct and fully confident."""
+        # Arrange
+        import numpy as np
+
+        y_true = np.array([0, 1, 0, 1])
+        p_pos = np.array([0.0, 1.0, 0.0, 1.0])
+
+        # Act
+        result = evaluation_stats.calibration(y_true, p_pos)
+
+        # Assert
+        assert result["brier"] == 0.0
+        assert result["ece"] == 0.0
+
+    def test_compute_evaluation_stats_is_deterministic_and_consistent(self) -> None:
+        """Verify bootstrap output is reproducible, brackets point estimates, and sums confusion counts."""
+        # Arrange
+        predictions = _synthetic_predictions()
+
+        # Act
+        first = evaluation_stats.compute_evaluation_stats(predictions, n_boot=200, seed=1)
+        second = evaluation_stats.compute_evaluation_stats(predictions, n_boot=200, seed=1)
+
+        # Assert
+        assert first == second
+        assert first["n_test"] == 120
+        for model in first["models"].values():
+            acc = model["accuracy"]
+            assert acc["ci"][0] <= acc["value"] <= acc["ci"][1]
+            assert acc["wilson_ci"][0] <= acc["value"] <= acc["wilson_ci"][1]
+            assert sum(model["confusion"].values()) == 120
+            assert 0.0 <= model["roc_auc"]["value"] <= 1.0
+        pair = next(p for p in first["pairwise"] if p["a"] == "distilbert" and p["b"] == "nb")
+        assert pair["accuracy_diff"]["value"] > 0
+        assert 0.0 <= pair["mcnemar"]["p_value"] <= 1.0
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"y_true": [], "models": {"lr": {"p_pos": []}}},
+            {"y_true": [0, 1], "models": {"lr": {"p_pos": [0.1]}}},
+            {"y_true": [0, 1], "models": {"lr": {"p_pos": [0.1, 1.5]}}},
+            {"y_true": [0, 2], "models": {"lr": {"p_pos": [0.1, 0.9]}}},
+            {"y_true": [0, 1], "models": {}},
+        ],
+    )
+    def test_compute_evaluation_stats_invalid_payload_raises_value_error(self, payload: Dict[str, Any]) -> None:
+        """Verify malformed prediction payloads are rejected."""
+        # Arrange / Act / Assert
+        with pytest.raises(ValueError):
+            evaluation_stats.compute_evaluation_stats(payload, n_boot=10)
+
+    def test_save_model_predictions_merges_models_and_discards_stale_labels(self, tmp_path: Path) -> None:
+        """Verify predictions merge per model and are reset when the test labels change."""
+        # Arrange
+        path = str(tmp_path / "preds.json")
+
+        # Act
+        evaluation_stats.save_model_predictions("lr", [0, 1], [0.2, 0.8], path)
+        evaluation_stats.save_model_predictions("nb", [0, 1], [0.3, 0.7], path)
+        merged = json.loads(Path(path).read_text(encoding="utf-8"))
+        evaluation_stats.save_model_predictions("distilbert", [1, 0, 1], [0.9, 0.1, 0.8], path)
+        reset = json.loads(Path(path).read_text(encoding="utf-8"))
+
+        # Assert
+        assert set(merged["models"]) == {"lr", "nb"}
+        assert set(reset["models"]) == {"distilbert"}
+
+
+# ---------------------------------------------------------------------------
+# Dashboard-side inference
+# ---------------------------------------------------------------------------
+
+_TRAIN_TEXTS = [
+    "great product works well and i love it",
+    "excellent quality very happy with this purchase",
+    "not good at all and it broke quickly",
+    "terrible waste of money never buying again",
+    "good value and fast shipping would buy again",
+    "poor quality and not worth the price",
+    "love the sound and the battery is excellent",
+    "stopped working after a week very disappointed",
+]
+_TRAIN_LABELS = [1, 1, 0, 0, 1, 0, 1, 0]
+
+
+class TestLrInference:
+    """Unit tests for src/lr_inference.py and the exported JSON model."""
+
+    @pytest.fixture
+    def exported_model(self, tmp_path: Path) -> Dict[str, Any]:
+        """Fit a small scikit-learn pipeline and export it the way the pipeline does."""
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from sklearn.linear_model import LogisticRegression
+
+        vectorizer = TfidfVectorizer(
+            max_features=200,
+            stop_words=baseline_models.SENTIMENT_STOP_WORDS,
+            ngram_range=(1, 2),
+        )
+        matrix = vectorizer.fit_transform(_TRAIN_TEXTS)
+        model = LogisticRegression(max_iter=1000, random_state=42).fit(matrix, _TRAIN_LABELS)
+        path = tmp_path / "lr_model.json"
+        baseline_models.export_lr_model(vectorizer, model, str(path))
+        return {"vectorizer": vectorizer, "model": model, "path": str(path)}
+
+    @pytest.mark.parametrize(
+        "review",
+        [
+            "Great value, I love it!",
+            "NOT good... it broke after <b>two</b> days",
+            "The battery is excellent but the price is poor.",
+            "terrible",
+        ],
+    )
+    def test_score_review_matches_scikit_learn_probability(self, exported_model: Dict[str, Any], review: str) -> None:
+        """Verify the numpy scorer reproduces scikit-learn's positive-class probability."""
+        # Arrange
+        loaded = lr_inference.load_lr_model(exported_model["path"])
+        cleaned = data_loader.clean_text(review)
+        expected = exported_model["model"].predict_proba(exported_model["vectorizer"].transform([cleaned]))[0, 1]
+
+        # Act
+        result = lr_inference.score_review(review, loaded)
+
+        # Assert
+        assert result["p_pos"] == pytest.approx(expected, abs=1e-6)
+
+    def test_score_review_unknown_vocabulary_returns_intercept_probability(self, exported_model: Dict[str, Any]) -> None:
+        """Verify text with no known terms falls back to the intercept-only probability."""
+        # Arrange
+        loaded = lr_inference.load_lr_model(exported_model["path"])
+
+        # Act
+        result = lr_inference.score_review("zzzz qqqq xxxx", loaded)
+
+        # Assert
+        assert result["known_terms"] == 0
+        assert result["p_pos"] == pytest.approx(1.0 / (1.0 + math.exp(-loaded["intercept"])))
+
+    def test_score_review_reports_terms_in_the_right_direction(self, exported_model: Dict[str, Any]) -> None:
+        """Verify positive contributions are positive and negative ones negative."""
+        # Arrange
+        loaded = lr_inference.load_lr_model(exported_model["path"])
+
+        # Act
+        result = lr_inference.score_review("excellent quality but not good and terrible", loaded)
+
+        # Assert
+        assert all(c > 0 for _, c in result["positive"])
+        assert all(c < 0 for _, c in result["negative"])
+
+    def test_load_lr_model_missing_keys_raises_value_error(self, tmp_path: Path) -> None:
+        """Verify an incomplete model file is rejected."""
+        # Arrange
+        path = tmp_path / "broken.json"
+        path.write_text(json.dumps({"vocab": {}}), encoding="utf-8")
+
+        # Act / Assert
+        with pytest.raises(ValueError, match="missing keys"):
+            lr_inference.load_lr_model(str(path))
+
+    @pytest.mark.parametrize("text", ["<p>Hello, WORLD 42!</p>", "  spaced   out  ", "", None, 5])
+    def test_clean_text_copy_matches_data_loader(self, text: Any) -> None:
+        """Verify the dashboard's clean_text mirrors the training pipeline's."""
+        # Arrange / Act / Assert
+        assert lr_inference.clean_text(text) == data_loader.clean_text(text)
+
+    def test_sentiment_stop_words_keep_negations(self) -> None:
+        """Verify negation words stay available as features while ordinary stop words are removed."""
+        # Arrange / Act / Assert
+        assert "not" not in baseline_models.SENTIMENT_STOP_WORDS
+        assert "never" not in baseline_models.SENTIMENT_STOP_WORDS
+        assert "the" in baseline_models.SENTIMENT_STOP_WORDS
+
+
+class TestSplitsAndTransformerHelpers:
+    """Unit tests for split configuration and transformer helpers."""
+
+    def test_data_config_split_sizes_default_and_validate(self) -> None:
+        """Verify validation and test sizes default sensibly and reject non-positive values."""
+        # Arrange / Act
+        config = data_loader.DataConfig()
+
+        # Assert
+        assert (config.val_size, config.test_size) == (500, 2000)
+        with pytest.raises(ValidationError):
+            data_loader.DataConfig(val_size=0)
+        with pytest.raises(ValidationError):
+            data_loader.DataConfig(test_size=0)
+
+    def test_softmax_positive_returns_probabilities(self) -> None:
+        """Verify two-class logits convert to positive-class probabilities."""
+        # Arrange
+        import numpy as np
+
+        logits = np.array([[0.0, 0.0], [0.0, 10.0], [10.0, 0.0]])
+
+        # Act
+        probs = transformer_finetune.softmax_positive(logits)
+
+        # Assert
+        assert probs[0] == pytest.approx(0.5)
+        assert probs[1] > 0.999
+        assert probs[2] < 0.001
+
+    def test_compute_metrics_perfect_logits_return_unit_scores(self) -> None:
+        """Verify Trainer metrics reach 1.0 for perfect predictions."""
+        # Arrange
+        import numpy as np
+
+        logits = np.array([[2.0, -2.0], [-2.0, 2.0], [3.0, -1.0], [-1.0, 3.0]])
+        labels = np.array([0, 1, 0, 1])
+
+        # Act
+        result = transformer_finetune.compute_metrics((logits, labels))
+
+        # Assert
+        assert result == {"accuracy": 1.0, "precision": 1.0, "recall": 1.0, "f1": 1.0}
+
+
+class TestReportWithEvaluationStats:
+    """Report generation using evaluation_stats.json."""
+
+    def test_build_pdf_report_uses_stats_and_ignores_mismatched_n(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        valid_report_artifacts: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Verify the report builds with matching stats and falls back when the sample size differs."""
+        # Arrange
+        monkeypatch.chdir(tmp_path)
+        predictions = _synthetic_predictions(n=20)
+        stats = evaluation_stats.compute_evaluation_stats(predictions, n_boot=100, seed=1)
+        stats_path = tmp_path / "evaluation_stats.json"
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+
+        # Act
+        report_generator.build_pdf_report()
+        with_stats = (tmp_path / "report.pdf").stat().st_size
+        stats["n_test"] = 999
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+        report_generator.build_pdf_report()
+
+        # Assert
+        assert with_stats > 0
         assert (tmp_path / "report.pdf").exists()

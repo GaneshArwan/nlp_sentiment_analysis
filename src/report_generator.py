@@ -3,7 +3,7 @@
 from html import escape
 import json
 import math
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -127,6 +127,7 @@ def generate_charts(
     baseline_metrics: Dict[str, Any],
     transformer_metrics: Dict[str, Any],
     n_test: int,
+    stats: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Generate Fig. 1 (overall model comparison) and Fig. 2 (per-class baselines)."""
     lr_acc = float(baseline_metrics["lr_accuracy"])
@@ -149,13 +150,19 @@ def generate_charts(
     metrics = ["Accuracy", "Precision", "Recall", "F1-Score"]
     all_scores = [lr_acc, lr_p, lr_r, lr_f1, nb_acc, nb_p, nb_r, nb_f1, t_acc, t_p, t_r, t_f1]
 
-    for model, scores in zip(
+    for model, model_key, scores in zip(
         models,
+        ("lr", "nb", "distilbert"),
         [[lr_acc, lr_p, lr_r, lr_f1], [nb_acc, nb_p, nb_r, nb_f1], [t_acc, t_p, t_r, t_f1]],
     ):
-        for metric, score in zip(metrics, scores):
-            ci = get_ci_for_metric(metric, score, n_test)
-            rows.append({"Model": model, "Metric": metric, "Score": score, "CI": ci})
+        for metric, metric_key, score in zip(metrics, ("accuracy", "macro_precision", "macro_recall", "macro_f1"), scores):
+            entry = _stat_entry(stats, model_key, metric_key)
+            if entry:
+                low, high = float(entry["ci"][0]), float(entry["ci"][1])
+            else:
+                half = get_ci_for_metric(metric, score, n_test)
+                low, high = max(score - half, 0.0), min(score + half, 1.0)
+            rows.append({"Model": model, "Metric": metric, "Score": score, "Low": low, "High": high})
 
     df = pd.DataFrame(rows)
 
@@ -168,21 +175,24 @@ def generate_charts(
     for i, metric in enumerate(metrics):
         sub = df[df["Metric"] == metric]
         scores_arr = [float(sub[sub["Model"] == m]["Score"].iloc[0]) for m in models]
-        ci_arr = [float(sub[sub["Model"] == m]["CI"].iloc[0]) for m in models]
+        low_arr = [float(sub[sub["Model"] == m]["Low"].iloc[0]) for m in models]
+        high_arr = [float(sub[sub["Model"] == m]["High"].iloc[0]) for m in models]
+        err_lo = [max(s - lo, 0.0) for s, lo in zip(scores_arr, low_arr)]
+        err_hi = [max(hi - s, 0.0) for s, hi in zip(scores_arr, high_arr)]
         offset = (i - 1.5) * width
         bars = ax.bar(
             x + offset,
             scores_arr,
             width,
             label=metric,
-            yerr=ci_arr,
+            yerr=[err_lo, err_hi],
             capsize=3,
             color=palette[i],
             edgecolor="#2D3748",
             linewidth=0.5,
             error_kw={"elinewidth": 1.0, "ecolor": "#2D3748"},
         )
-        for bar, score, err in zip(bars, scores_arr, ci_arr):
+        for bar, score, err in zip(bars, scores_arr, err_hi):
             ax.text(
                 bar.get_x() + bar.get_width() / 2.0,
                 min(score + err + 0.012, 1.03),
@@ -309,24 +319,61 @@ def _draw_page_chrome(canvas: Canvas, doc: BaseDocTemplate) -> None:
     canvas.setFont("Helvetica", 8)
     canvas.setFillColor(MUTED)
     if doc.page > 1:
-        canvas.drawString(doc.leftMargin, height - 0.38 * inch, "E-Commerce Sentiment Analysis & Triage — Model QA Report")
+        canvas.drawString(doc.leftMargin, height - 0.38 * inch, "Review sentiment benchmark: model evaluation report")
         canvas.drawRightString(width - doc.rightMargin, height - 0.38 * inch, "Dataset: fancyzhx/amazon_polarity")
 
-    canvas.drawString(doc.leftMargin, 0.32 * inch, "Metrics sourced dynamically from JSON evaluation artifacts")
+    canvas.drawString(doc.leftMargin, 0.32 * inch, "All figures are read from the JSON evaluation artifacts")
     canvas.drawRightString(width - doc.rightMargin, 0.32 * inch, f"Page {doc.page}")
     canvas.restoreState()
 
 
 def _format_pvalue(p_val: float) -> str:
-    """Format p-value clearly without claiming p=0.0000."""
+    """Format a p-value without claiming p = 0.0000 (markup-safe for Paragraph)."""
     if p_val < 0.0001:
-        return "p < 0.0001"
+        return "p &lt; 0.0001"
     return f"p = {p_val:.4f}"
+
+
+ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"]
+MODEL_KEYS = {"lr": "TF-IDF + LR", "nb": "Multinomial NB", "distilbert": "DistilBERT"}
+
+
+def _load_optional_stats(path: str = "evaluation_stats.json") -> Optional[Dict[str, Any]]:
+    """Load evaluation_stats.json when present and well formed, else None."""
+    try:
+        data = load_and_validate_metrics(path)
+    except ValueError:
+        return None
+    models = data.get("models")
+    return data if isinstance(models, dict) and models else None
+
+
+def _stat_entry(stats: Optional[Dict[str, Any]], key: str, metric: str) -> Optional[Dict[str, Any]]:
+    entry = (stats or {}).get("models", {}).get(key, {}).get(metric)
+    if isinstance(entry, dict) and isinstance(entry.get("ci"), list) and len(entry["ci"]) == 2:
+        return entry
+    return None
+
+
+def _interval(stats: Optional[Dict[str, Any]], key: str, metric: str, value: float, n_test: int, composite: bool) -> str:
+    """Format 'value [lo, hi]' from bootstrap stats, or 'value +/- half' from the approximation."""
+    entry = _stat_entry(stats, key, metric)
+    if entry:
+        return f"{value:.3f} [{entry['ci'][0]:.3f}, {entry['ci'][1]:.3f}]"
+    half = approx_composite_ci(value, n_test) if composite else calc_accuracy_ci(value, n_test)
+    return f"{value:.3f} &plusmn; {half:.3f}"
+
+
+def _find_pair(stats: Optional[Dict[str, Any]], a: str, b: str) -> Optional[Dict[str, Any]]:
+    for pair in (stats or {}).get("pairwise", []):
+        if pair.get("a") == a and pair.get("b") == b:
+            return pair
+    return None
 
 
 def build_pdf_report() -> None:
     """Validate JSON artifacts, render charts, and build report.pdf."""
-    print("Generating Data Science & Model QA Evaluation Report...")
+    print("Generating model evaluation report...")
 
     try:
         baseline_metrics = load_and_validate_metrics("baseline_metrics.json")
@@ -388,23 +435,52 @@ def build_pdf_report() -> None:
     except KeyError as e:
         raise KeyError(f"Missing expected key in JSON metrics: {str(e)}")
 
-    generate_charts(baseline_metrics, transformer_metrics, n_test)
+    stats = _load_optional_stats()
+    if stats is not None and stats.get("n_test") != n_test:
+        print(f"evaluation_stats.json covers {stats.get('n_test')} reviews, not {n_test}; ignoring it.")
+        stats = None
+
+    generate_charts(baseline_metrics, transformer_metrics, n_test, stats)
     has_per_class = _has_per_class_metrics(baseline_metrics)
 
-    # Derived statistical comparisons
-    z_lr, p_lr = calc_two_proportion_ztest(t_acc_f, lr_acc_f, n_test, n_test)
-    z_nb, p_nb = calc_two_proportion_ztest(t_acc_f, nb_acc_f, n_test, n_test)
-    f1_lift_lr_pp = (t_f1_f - lr_f1_f) * 100.0
-    acc_lift_lr_pp = (t_acc_f - lr_acc_f) * 100.0
-    err_red_lr = ((1.0 - lr_acc_f) - (1.0 - t_acc_f)) / (1.0 - lr_acc_f) * 100.0 if lr_acc_f < 1.0 else 0.0
-    err_red_nb = ((1.0 - nb_acc_f) - (1.0 - t_acc_f)) / (1.0 - nb_acc_f) * 100.0 if nb_acc_f < 1.0 else 0.0
+    # Strongest baseline by macro F1 anchors every comparison in the text.
+    base_key = "lr" if lr_f1_f >= nb_f1_f else "nb"
+    base_label = MODEL_KEYS[base_key]
+    base_acc_f = lr_acc_f if base_key == "lr" else nb_acc_f
+    base_f1_f = lr_f1_f if base_key == "lr" else nb_f1_f
+    f1_lift_pp = (t_f1_f - base_f1_f) * 100.0
+    err_red = ((1.0 - base_acc_f) - (1.0 - t_acc_f)) / (1.0 - base_acc_f) * 100.0 if base_acc_f < 1.0 else 0.0
+
+    pair_base = _find_pair(stats, "distilbert", base_key)
+    if pair_base:
+        p_val = float(pair_base["mcnemar"]["p_value"])
+        gap = pair_base["accuracy_diff"]
+        sig_text = (
+            f"paired McNemar test {_format_pvalue(p_val)}; accuracy gap {gap['value'] * 100:+.2f} pp, "
+            f"95% CI {gap['ci'][0] * 100:+.2f} to {gap['ci'][1] * 100:+.2f}"
+        )
+        sig_short = f"McNemar {_format_pvalue(p_val)}"
+    else:
+        z_base, p_val = calc_two_proportion_ztest(t_acc_f, base_acc_f, n_test, n_test)
+        sig_text = f"independent two-proportion z = {z_base:.2f}, {_format_pvalue(p_val)}"
+        sig_short = f"z={z_base:.2f}, {_format_pvalue(p_val)}"
+    verdict = "outperformed" if p_val < 0.05 and t_acc_f > base_acc_f else "did not clearly outperform"
+    interval_desc = (
+        f"percentile bootstrap intervals from {stats.get('n_bootstrap', 0):,} paired resamples of the test reviews"
+        if stats else "approximations (binomial for accuracy, variance inflation factor 1.5 for the other metrics)"
+    )
 
     eval_loss = transformer_metrics.get("eval_loss")
     eval_runtime = transformer_metrics.get("eval_runtime")
     eval_sps = transformer_metrics.get("eval_samples_per_second")
     eval_epoch = transformer_metrics.get("epoch")
+    n_train = transformer_metrics.get("n_train")
+    n_val = transformer_metrics.get("n_validation")
+    epochs_txt = str(int(eval_epoch)) if _is_valid_number(eval_epoch) else "n/a"
 
-    # Document setup (single-column letter)
+    table_keys = ["setup", "perf"] + (["pair", "rel"] if stats else []) + (["cls"] if has_per_class else []) + ["lda"]
+    tl = {key: f"Table {ROMAN[i + 1]}" for i, key in enumerate(table_keys)}
+
     margin = 0.60 * inch
     doc = BaseDocTemplate(
         "report.pdf",
@@ -418,15 +494,14 @@ def build_pdf_report() -> None:
     doc.addPageTemplates([PageTemplate(id="Report", frames=[frame], onPage=_draw_page_chrome)])
     usable_width = doc.width
 
-    # Typography styles
     s_title = ParagraphStyle("RepTitle", fontName="Helvetica-Bold", fontSize=17.5, leading=21, textColor=NAVY, spaceAfter=3)
     s_subtitle = ParagraphStyle("RepSub", fontName="Helvetica", fontSize=10, leading=13, textColor=SLATE, spaceAfter=6)
     s_meta = ParagraphStyle("RepMeta", fontName="Helvetica", fontSize=8.3, leading=11, textColor=MUTED, spaceAfter=10)
-    s_h1 = ParagraphStyle("RepH1", fontName="Helvetica-Bold", fontSize=11.5, leading=14, textColor=NAVY, spaceBefore=9, spaceAfter=4)
-    s_h2 = ParagraphStyle("RepH2", fontName="Helvetica-Bold", fontSize=9.8, leading=12.5, textColor=ACCENT_BLUE, spaceBefore=6, spaceAfter=3)
-    s_body = ParagraphStyle("RepBody", fontName="Helvetica", fontSize=9.3, leading=13, textColor=DARK_TEXT, alignment=TA_JUSTIFY, spaceAfter=5)
-    s_bullet = ParagraphStyle("RepBullet", fontName="Helvetica", fontSize=9.0, leading=12.2, textColor=DARK_TEXT, leftIndent=12, firstLineIndent=-8, spaceAfter=2.0)
-    s_caption = ParagraphStyle("RepCaption", fontName="Helvetica-Oblique", fontSize=8.2, leading=10.5, textColor=SLATE, alignment=TA_CENTER, spaceBefore=3, spaceAfter=8)
+    s_h1 = ParagraphStyle("RepH1", fontName="Helvetica-Bold", fontSize=11.5, leading=14, textColor=NAVY, spaceBefore=7, spaceAfter=3)
+    s_h2 = ParagraphStyle("RepH2", fontName="Helvetica-Bold", fontSize=9.8, leading=12.5, textColor=ACCENT_BLUE, spaceBefore=5, spaceAfter=2.5)
+    s_body = ParagraphStyle("RepBody", fontName="Helvetica", fontSize=9.2, leading=12.6, textColor=DARK_TEXT, alignment=TA_JUSTIFY, spaceAfter=4)
+    s_bullet = ParagraphStyle("RepBullet", fontName="Helvetica", fontSize=8.9, leading=11.8, textColor=DARK_TEXT, leftIndent=12, firstLineIndent=-8, spaceAfter=1.5)
+    s_caption = ParagraphStyle("RepCaption", fontName="Helvetica-Oblique", fontSize=8.1, leading=10, textColor=SLATE, alignment=TA_CENTER, spaceBefore=2, spaceAfter=5)
     s_cell = ParagraphStyle("RepCell", fontName="Helvetica", fontSize=8.3, leading=10.5, textColor=DARK_TEXT)
     s_cell_hdr = ParagraphStyle("RepCellHdr", fontName="Helvetica-Bold", fontSize=8.3, leading=10.5, textColor=colors.white)
     s_kpi_lbl = ParagraphStyle("KpiLbl", fontName="Helvetica-Bold", fontSize=7.5, leading=10, textColor=SLATE, alignment=TA_CENTER)
@@ -434,63 +509,72 @@ def build_pdf_report() -> None:
     s_kpi_sub = ParagraphStyle("KpiSub", fontName="Helvetica", fontSize=7.5, leading=10, textColor=MUTED, alignment=TA_CENTER)
     s_ref = ParagraphStyle("RepRef", fontName="Helvetica", fontSize=8.2, leading=11, textColor=SLATE, spaceAfter=2.5)
 
+    def make_table(rows: List[List[Any]], col_widths: List[float], bold_last: bool = False, center_from: int = 1) -> Table:
+        table = Table(rows, colWidths=col_widths)
+        style = [
+            ("BACKGROUND", (0, 0), (-1, 0), NAVY),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ALT_ROW]),
+            ("BOX", (0, 0), (-1, -1), 0.75, BORDER),
+            ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
+            ("TOPPADDING", (0, 0), (-1, -1), 3),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("ALIGN", (center_from, 1), (-1, -1), "CENTER"),
+        ]
+        if bold_last:
+            style.append(("BACKGROUND", (0, len(rows) - 1), (-1, len(rows) - 1), colors.HexColor("#EBF4FF")))
+        table.setStyle(TableStyle(style))
+        return table
+
+    def cell(text: str, bold: bool = False) -> Paragraph:
+        return Paragraph(f"<b>{text}</b>" if bold else text, s_cell)
+
+    def hdr(text: str) -> Paragraph:
+        return Paragraph(text, s_cell_hdr)
+
     story: List[Any] = []
 
-    # Header block
-    story.append(Paragraph("E-Commerce Sentiment Classification &amp; Complaint Triage", s_title))
-    story.append(Paragraph("Comparative Benchmarking of Heuristic Baselines vs. Fine-Tuned DistilBERT with LDA Topic Discovery", s_subtitle))
+    story.append(Paragraph("Review Sentiment Benchmark and Complaint Topics", s_title))
+    story.append(Paragraph("TF-IDF baselines compared with fine-tuned DistilBERT on Amazon product reviews, with LDA topics from negative reviews", s_subtitle))
     story.append(
         Paragraph(
             f"<b>Repository:</b> GaneshArwan/nlp_sentiment_analysis &nbsp;|&nbsp; "
             f"<b>Dataset:</b> fancyzhx/amazon_polarity &nbsp;|&nbsp; "
-            f"<b>Test Split:</b> N={n_test} ({pos_pct:.2f}% Pos / {neg_pct:.2f}% Neg) &nbsp;|&nbsp; "
+            f"<b>Test split:</b> N={n_test} ({pos_pct:.2f}% positive, {neg_pct:.2f}% negative) &nbsp;|&nbsp; "
             f"<b>Seed:</b> 42",
             s_meta,
         )
     )
 
-    # Executive Summary
     story.append(Paragraph("Executive Summary", s_h1))
     story.append(
         Paragraph(
-            f"We benchmarked two TF-IDF heuristic baselines (Logistic Regression and Multinomial Naive Bayes) against a "
-            f"fine-tuned <font face='Courier'>distilbert-base-uncased</font> classifier on N={n_test} held-out Amazon product "
-            f"reviews, paired with k={len(lda_topics)}-topic Latent Dirichlet Allocation (LDA) on negative training reviews. "
-            f"DistilBERT achieved <b>{t_f1_f:.3f}</b> macro F1 and <b>{t_acc_f:.3f}</b> accuracy, outperforming TF-IDF+LR "
-            f"by <b>{f1_lift_lr_pp:+.2f} pp</b> macro F1 and reducing classification error rate by <b>{err_red_lr:.1f}%</b> "
-            f"(two-proportion z={z_lr:.2f}, {_format_pvalue(p_lr)}). Unsupervised LDA surfaced {len(lda_topics)} recurring "
-            f"complaint clusters spanning gaming/software media, music CDs, books/film, general product value, and hardware/connector failures.",
+            f"We compared two TF-IDF baselines (Logistic Regression and Multinomial Naive Bayes) with a fine-tuned "
+            f"<font face='Courier'>distilbert-base-uncased</font> classifier on {n_test:,} held-out Amazon reviews, and fit a "
+            f"{len(lda_topics)}-topic LDA model on negative training reviews. DistilBERT reached <b>{t_f1_f:.3f}</b> macro F1 and "
+            f"<b>{t_acc_f:.3f}</b> accuracy. Against the strongest baseline ({base_label}) it {verdict} on accuracy: "
+            f"a <b>{f1_lift_pp:+.2f} pp</b> macro F1 difference and a <b>{err_red:.1f}%</b> relative error reduction "
+            f"({sig_text}). Intervals in this report are {interval_desc}.",
             s_body,
         )
     )
 
-    # 4-Card KPI Strip
-    kpi_4_lbl = "EVAL THROUGHPUT" if _is_valid_number(eval_sps) else "EVALUATED TEST N"
+    f1_entry = _stat_entry(stats, "distilbert", "macro_f1")
+    f1_ci_txt = (
+        f"95% CI {f1_entry['ci'][0]:.3f} to {f1_entry['ci'][1]:.3f}" if f1_entry
+        else f"95% CI &plusmn;{approx_composite_ci(t_f1_f, n_test):.3f}"
+    )
+    kpi_4_lbl = "EVAL THROUGHPUT" if _is_valid_number(eval_sps) else "TEST REVIEWS"
     kpi_4_val = f"{float(eval_sps):.1f} rev/s" if _is_valid_number(eval_sps) else f"N={n_test}"
     kpi_4_sub = (
         f"loss={float(eval_loss):.3f}, {float(eval_runtime):.1f}s"
         if (_is_valid_number(eval_loss) and _is_valid_number(eval_runtime))
-        else f"{pos_pct:.1f}% pos / {neg_pct:.1f}% neg"
+        else f"{pos_pct:.1f}% positive"
     )
     kpi_data = [
-        [
-            Paragraph("DISTILBERT MACRO F1", s_kpi_lbl),
-            Paragraph("LIFT VS TF-IDF+LR", s_kpi_lbl),
-            Paragraph("ERROR REDUCTION", s_kpi_lbl),
-            Paragraph(kpi_4_lbl, s_kpi_lbl),
-        ],
-        [
-            Paragraph(f"{t_f1_f:.3f}", s_kpi_val),
-            Paragraph(f"{f1_lift_lr_pp:+.2f} pp", s_kpi_val),
-            Paragraph(f"{err_red_lr:.1f}%", s_kpi_val),
-            Paragraph(kpi_4_val, s_kpi_val),
-        ],
-        [
-            Paragraph(f"95% CI: &plusmn;{approx_composite_ci(t_f1_f, n_test):.3f}", s_kpi_sub),
-            Paragraph(f"z={z_lr:.2f}, {_format_pvalue(p_lr)}", s_kpi_sub),
-            Paragraph(f"{1.0 - lr_acc_f:.1%} &rarr; {1.0 - t_acc_f:.1%} err", s_kpi_sub),
-            Paragraph(kpi_4_sub, s_kpi_sub),
-        ],
+        [Paragraph("DISTILBERT MACRO F1", s_kpi_lbl), Paragraph("DIFFERENCE VS BEST BASELINE", s_kpi_lbl), Paragraph("ERROR REDUCTION", s_kpi_lbl), Paragraph(kpi_4_lbl, s_kpi_lbl)],
+        [Paragraph(f"{t_f1_f:.3f}", s_kpi_val), Paragraph(f"{f1_lift_pp:+.2f} pp", s_kpi_val), Paragraph(f"{err_red:.1f}%", s_kpi_val), Paragraph(kpi_4_val, s_kpi_val)],
+        [Paragraph(f1_ci_txt, s_kpi_sub), Paragraph(sig_short, s_kpi_sub), Paragraph(f"{1.0 - base_acc_f:.1%} &rarr; {1.0 - t_acc_f:.1%} error", s_kpi_sub), Paragraph(kpi_4_sub, s_kpi_sub)],
     ]
     kpi_table = Table(kpi_data, colWidths=[usable_width / 4.0] * 4)
     kpi_table.setStyle(
@@ -509,239 +593,216 @@ def build_pdf_report() -> None:
     story.append(kpi_table)
     story.append(Spacer(1, 8))
 
-    # Section 1: Experimental Setup
-    story.append(Paragraph("1. Experimental Setup &amp; Pipeline Architecture", s_h1))
+    # Section 1
+    story.append(Paragraph("1. Experimental Setup", s_h1))
+    split_txt = (
+        f"{int(n_train):,} training, {int(n_val):,} validation, and {n_test:,} test reviews"
+        if _is_valid_number(n_train) and _is_valid_number(n_val)
+        else f"{n_test:,} test reviews"
+    )
     story.append(
         Paragraph(
-            f"All models were trained and evaluated deterministically (seed=42) on binary review sentiment labels "
-            f"(0=Negative, 1=Positive) extracted from <font face='Courier'>fancyzhx/amazon_polarity</font>. Text preprocessing "
-            f"(<font face='Courier'>clean_text</font>) strips HTML tags, removes non-alphabetic characters and digits, lowercases, "
-            f"and normalizes whitespace. Under default <font face='Courier'>DataConfig</font>, 2,000 training and 400 test reviews are "
-            f"sampled; the evaluated test split here has N={n_test} samples ({int(pos_support)} positive, {int(neg_support)} negative).",
+            f"Reviews come from <font face='Courier'>fancyzhx/amazon_polarity</font> (0 = negative, 1 = positive), sampled with seed 42 into "
+            f"{split_txt}. Validation rows are drawn from the training split and never overlap training rows; the test split is scored once, "
+            f"after model selection. Text cleaning (<font face='Courier'>clean_text</font>) strips HTML, digits, and punctuation, lowercases, "
+            f"and collapses whitespace. The test split holds {int(pos_support)} positive and {int(neg_support)} negative reviews.",
             s_body,
         )
     )
     setup_rows = [
-        [Paragraph("Component", s_cell_hdr), Paragraph("Configuration / Hyperparameters", s_cell_hdr), Paragraph("Role in Pipeline", s_cell_hdr)],
-        [Paragraph("TF-IDF + Logistic Regression", s_cell), Paragraph("TfidfVectorizer(max_features=5000, stop_words='english'); LR(max_iter=1000, seed=42)", s_cell), Paragraph("Linear bag-of-words baseline", s_cell)],
-        [Paragraph("TF-IDF + Multinomial NB", s_cell), Paragraph("Shared 5,000-term TF-IDF matrix; MultinomialNB() default smoothing", s_cell), Paragraph("Probabilistic generative baseline", s_cell)],
-        [Paragraph("DistilBERT Fine-Tune", s_cell), Paragraph(f"distilbert-base-uncased, max_length=128, lr=2e-5, batch=8, epochs={int(eval_epoch) if _is_valid_number(eval_epoch) else 1}, weight_decay=0.01", s_cell), Paragraph("Contextual attention classifier", s_cell)],
-        [Paragraph("Negative-Review LDA", s_cell), Paragraph(f"CountVectorizer(max_df=0.95, min_df=2, English stop words); LDA(k={len(lda_topics)}, online, max_iter=5)", s_cell), Paragraph("Complaint topic discovery on negative train set", s_cell)],
+        [hdr("Component"), hdr("Configuration"), hdr("Role")],
+        [cell("TF-IDF + Logistic Regression"), cell("TfidfVectorizer(max_features=5000, unigrams and bigrams, English stop words except negations); LR(max_iter=1000, seed=42)"), cell("Linear baseline")],
+        [cell("TF-IDF + Multinomial NB"), cell("Same TF-IDF matrix; MultinomialNB() default smoothing"), cell("Probabilistic baseline")],
+        [cell("DistilBERT"), cell(f"distilbert-base-uncased, max_length=128, lr=2e-5, batch=8, {epochs_txt} epochs, weight_decay=0.01; best epoch by validation F1"), cell("Fine-tuned transformer")],
+        [cell("Negative-review LDA"), cell(f"CountVectorizer(max_df=0.95, min_df=2, English stop words plus contraction fragments); LDA(k={len(lda_topics)}, online, max_iter=5)"), cell("Complaint topic discovery")],
     ]
-    setup_table = Table(setup_rows, colWidths=[1.55 * inch, 3.45 * inch, usable_width - 5.0 * inch])
-    setup_table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ALT_ROW]),
-                ("BOX", (0, 0), (-1, -1), 0.75, BORDER),
-                ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ]
-        )
-    )
-    story.append(KeepTogether([setup_table, Paragraph("Table I. Pipeline configuration and model specification summary.", s_caption)]))
+    setup_table = make_table(setup_rows, [1.55 * inch, 3.75 * inch, usable_width - 5.3 * inch], center_from=3)
+    story.append(KeepTogether([setup_table, Paragraph(f"{tl['setup']}. Pipeline configuration.", s_caption)]))
 
-    # Section 2: Model Evaluation & Statistical Analysis
-    story.append(Paragraph("2. Model Evaluation &amp; Statistical Comparison", s_h1))
-    story.append(
-        Paragraph(
-            "Table II reports macro-averaged Precision, Recall, F1-Score, and overall Accuracy across all three architectures. "
-            "Accuracy CIs use standard binomial intervals (1.96 * sqrt(p(1-p)/N)); composite Precision, Recall, and F1 CIs apply a "
-            "conservative Variance Inflation Factor (VIF=1.5) because per-sample test predictions for exact bootstrap CIs are not persisted.",
-            s_body,
+    # Section 2
+    story.append(Paragraph("2. Evaluation", s_h1))
+    if stats:
+        intro = (
+            f"{tl['perf']} reports accuracy and macro-averaged precision, recall, and F1 for all three models with 95% percentile bootstrap "
+            f"intervals ({stats.get('n_bootstrap', 0):,} resamples of the test reviews, the same resamples for every model)."
         )
-    )
+    else:
+        intro = (
+            f"{tl['perf']} reports accuracy and macro-averaged precision, recall, and F1. Accuracy intervals are binomial; the other "
+            f"intervals use a variance inflation factor of 1.5 because per-review predictions were not available."
+        )
+    story.append(Paragraph(intro, s_body))
 
-    t_extra = (
-        f"loss={float(eval_loss):.3f}, {float(eval_runtime):.2f}s"
-        if (_is_valid_number(eval_loss) and _is_valid_number(eval_runtime))
-        else "N/A"
-    )
     perf_rows = [
-        [
-            Paragraph("Model", s_cell_hdr),
-            Paragraph("Precision (Macro)", s_cell_hdr),
-            Paragraph("Recall (Macro)", s_cell_hdr),
-            Paragraph("F1-Score (Macro)", s_cell_hdr),
-            Paragraph("Accuracy", s_cell_hdr),
-            Paragraph("Notes", s_cell_hdr),
-        ],
-        [
-            Paragraph("TF-IDF + LR", s_cell),
-            Paragraph(f"{lr_p_f:.3f} &plusmn; {approx_composite_ci(lr_p_f, n_test):.3f}", s_cell),
-            Paragraph(f"{lr_r_f:.3f} &plusmn; {approx_composite_ci(lr_r_f, n_test):.3f}", s_cell),
-            Paragraph(f"{lr_f1_f:.3f} &plusmn; {approx_composite_ci(lr_f1_f, n_test):.3f}", s_cell),
-            Paragraph(f"{lr_acc_f:.3f} &plusmn; {calc_accuracy_ci(lr_acc_f, n_test):.3f}", s_cell),
-            Paragraph("Linear baseline", s_cell),
-        ],
-        [
-            Paragraph("Multinomial NB", s_cell),
-            Paragraph(f"{nb_p_f:.3f} &plusmn; {approx_composite_ci(nb_p_f, n_test):.3f}", s_cell),
-            Paragraph(f"{nb_r_f:.3f} &plusmn; {approx_composite_ci(nb_r_f, n_test):.3f}", s_cell),
-            Paragraph(f"{nb_f1_f:.3f} &plusmn; {approx_composite_ci(nb_f1_f, n_test):.3f}", s_cell),
-            Paragraph(f"{nb_acc_f:.3f} &plusmn; {calc_accuracy_ci(nb_acc_f, n_test):.3f}", s_cell),
-            Paragraph("Naive Bayes baseline", s_cell),
-        ],
-        [
-            Paragraph("<b>DistilBERT</b>", s_cell),
-            Paragraph(f"<b>{t_p_f:.3f} &plusmn; {approx_composite_ci(t_p_f, n_test):.3f}</b>", s_cell),
-            Paragraph(f"<b>{t_r_f:.3f} &plusmn; {approx_composite_ci(t_r_f, n_test):.3f}</b>", s_cell),
-            Paragraph(f"<b>{t_f1_f:.3f} &plusmn; {approx_composite_ci(t_f1_f, n_test):.3f}</b>", s_cell),
-            Paragraph(f"<b>{t_acc_f:.3f} &plusmn; {calc_accuracy_ci(t_acc_f, n_test):.3f}</b>", s_cell),
-            Paragraph(t_extra, s_cell),
-        ],
+        [hdr("Model"), hdr("Accuracy"), hdr("Macro precision"), hdr("Macro recall"), hdr("Macro F1")],
+        [cell("TF-IDF + LR"), cell(_interval(stats, "lr", "accuracy", lr_acc_f, n_test, False)), cell(_interval(stats, "lr", "macro_precision", lr_p_f, n_test, True)), cell(_interval(stats, "lr", "macro_recall", lr_r_f, n_test, True)), cell(_interval(stats, "lr", "macro_f1", lr_f1_f, n_test, True))],
+        [cell("Multinomial NB"), cell(_interval(stats, "nb", "accuracy", nb_acc_f, n_test, False)), cell(_interval(stats, "nb", "macro_precision", nb_p_f, n_test, True)), cell(_interval(stats, "nb", "macro_recall", nb_r_f, n_test, True)), cell(_interval(stats, "nb", "macro_f1", nb_f1_f, n_test, True))],
+        [cell("DistilBERT", True), cell(_interval(stats, "distilbert", "accuracy", t_acc_f, n_test, False), True), cell(_interval(stats, "distilbert", "macro_precision", t_p_f, n_test, True), True), cell(_interval(stats, "distilbert", "macro_recall", t_r_f, n_test, True), True), cell(_interval(stats, "distilbert", "macro_f1", t_f1_f, n_test, True), True)],
     ]
-    perf_table = Table(
-        perf_rows,
-        colWidths=[1.15 * inch, 1.15 * inch, 1.15 * inch, 1.15 * inch, 1.10 * inch, usable_width - 5.70 * inch],
-    )
-    perf_table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-                ("ROWBACKGROUNDS", (0, 1), (-1, 2), [colors.white, ALT_ROW]),
-                ("BACKGROUND", (0, 3), (-1, 3), colors.HexColor("#EBF4FF")),
-                ("BOX", (0, 0), (-1, -1), 0.75, BORDER),
-                ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("ALIGN", (1, 1), (4, -1), "CENTER"),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]
-        )
-    )
-    story.append(KeepTogether([perf_table, Paragraph(f"Table II. Macro-averaged performance on N={n_test} test reviews with 95% CIs.", s_caption)]))
+    perf_table = make_table(perf_rows, [1.3 * inch] + [(usable_width - 1.3 * inch) / 4.0] * 4, bold_last=True)
+    story.append(KeepTogether([perf_table, Paragraph(f"{tl['perf']}. Test-set performance (N={n_test}) with 95% intervals.", s_caption)]))
 
-    fig1_img = Image("accuracy_chart.png", width=6.4 * inch, height=3.1 * inch)
-    story.append(KeepTogether([fig1_img, Paragraph("Fig. 1. Macro-averaged Accuracy, Precision, Recall, and F1-Score with 95% confidence intervals.", s_caption)]))
+    fig1_img = Image("accuracy_chart.png", width=5.6 * inch, height=2.8 * inch)
+    story.append(KeepTogether([fig1_img, Paragraph("Fig. 1. Accuracy, macro precision, macro recall, and macro F1 with 95% intervals.", s_caption)]))
 
-    story.append(Paragraph("2.1 Statistical Significance &amp; Error-Rate Reduction", s_h2))
-    story.append(
-        Paragraph(
-            f"Under an independent two-proportion z-test (used as an approximation without paired prediction vectors for McNemar's test), "
-            f"DistilBERT's accuracy gain over TF-IDF+LR ({acc_lift_lr_pp:+.2f} pp, {lr_acc_f:.3f} &rarr; {t_acc_f:.3f}) yields "
-            f"<b>z = {z_lr:.2f} ({_format_pvalue(p_lr)})</b>, corresponding to a <b>{err_red_lr:.1f}%</b> relative error reduction. "
-            f"Compared against Multinomial NB ({nb_acc_f:.3f} &rarr; {t_acc_f:.3f}), DistilBERT achieves a "
-            f"<b>{(t_acc_f - nb_acc_f) * 100.0:+.2f} pp</b> gain (<b>z = {z_nb:.2f}, {_format_pvalue(p_nb)}</b>; "
-            f"<b>{err_red_nb:.1f}%</b> relative error reduction). Attentional representations resolve negation and multi-word sentiment "
-            f"reversals that bag-of-words n-grams lose.",
-            s_body,
-        )
-    )
-
-    if has_per_class:
-        lr0 = baseline_metrics["lr_report"]["0"]
-        lr1 = baseline_metrics["lr_report"]["1"]
-        nb0 = baseline_metrics["nb_report"]["0"]
-        nb1 = baseline_metrics["nb_report"]["1"]
-        story.append(Paragraph("2.2 Heuristic Class-Level Breakdown", s_h2))
+    if stats:
+        story.append(Paragraph("2.1 Paired Model Comparison", s_h2))
+        pair_sentences = []
+        for other in ("lr", "nb"):
+            pr = _find_pair(stats, "distilbert", other)
+            if pr:
+                gap = pr["accuracy_diff"]
+                pair_sentences.append(
+                    f"over {MODEL_KEYS[other]} the accuracy gap is <b>{gap['value'] * 100:+.2f} pp</b> "
+                    f"(95% CI {gap['ci'][0] * 100:+.2f} to {gap['ci'][1] * 100:+.2f}; McNemar {_format_pvalue(float(pr['mcnemar']['p_value']))})"
+                )
         story.append(
             Paragraph(
-                f"Per-class inspection of the heuristic baselines (Table III, Fig. 2) shows balanced behavior for TF-IDF+LR "
-                f"(Negative recall {float(lr0['recall']):.3f} vs. Positive recall {float(lr1['recall']):.3f}), whereas Multinomial NB "
-                f"exhibits slightly higher Negative recall ({float(nb0['recall']):.3f}) alongside lower Negative precision "
-                f"({float(nb0['precision']):.3f}), indicating false-negative drift on nuanced positive reviews. "
-                f"Note that <font face='Courier'>transformer_metrics.json</font> logs macro-averaged summary metrics only, so "
-                f"per-class DistilBERT confusion breakdowns require persisting test predictions in a future run.",
+                f"All models scored the same {n_test:,} reviews, so differences are tested with paired methods rather than as independent samples. "
+                f"For DistilBERT, " + "; ".join(pair_sentences) + ". "
+                f"McNemar's exact test uses only the reviews on which the two models disagree.",
                 s_body,
             )
         )
-        cls_rows = [
-            [Paragraph("Model", s_cell_hdr), Paragraph("Class", s_cell_hdr), Paragraph("Precision", s_cell_hdr), Paragraph("Recall", s_cell_hdr), Paragraph("F1-Score", s_cell_hdr), Paragraph("Support", s_cell_hdr)],
-            [Paragraph("TF-IDF + LR", s_cell), Paragraph("0 (Negative)", s_cell), Paragraph(f"{float(lr0['precision']):.3f}", s_cell), Paragraph(f"{float(lr0['recall']):.3f}", s_cell), Paragraph(f"{float(lr0['f1-score']):.3f}", s_cell), Paragraph(f"{int(lr0['support'])}", s_cell)],
-            [Paragraph("TF-IDF + LR", s_cell), Paragraph("1 (Positive)", s_cell), Paragraph(f"{float(lr1['precision']):.3f}", s_cell), Paragraph(f"{float(lr1['recall']):.3f}", s_cell), Paragraph(f"{float(lr1['f1-score']):.3f}", s_cell), Paragraph(f"{int(lr1['support'])}", s_cell)],
-            [Paragraph("Multinomial NB", s_cell), Paragraph("0 (Negative)", s_cell), Paragraph(f"{float(nb0['precision']):.3f}", s_cell), Paragraph(f"{float(nb0['recall']):.3f}", s_cell), Paragraph(f"{float(nb0['f1-score']):.3f}", s_cell), Paragraph(f"{int(nb0['support'])}", s_cell)],
-            [Paragraph("Multinomial NB", s_cell), Paragraph("1 (Positive)", s_cell), Paragraph(f"{float(nb1['precision']):.3f}", s_cell), Paragraph(f"{float(nb1['recall']):.3f}", s_cell), Paragraph(f"{float(nb1['f1-score']):.3f}", s_cell), Paragraph(f"{int(nb1['support'])}", s_cell)],
-        ]
-        cls_table = Table(cls_rows, colWidths=[1.35 * inch, 1.15 * inch, 1.05 * inch, 1.05 * inch, 1.05 * inch, usable_width - 5.65 * inch])
-        cls_table.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ALT_ROW]),
-                    ("BOX", (0, 0), (-1, -1), 0.75, BORDER),
-                    ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                    ("ALIGN", (2, 1), (-1, -1), "CENTER"),
-                ]
+        pair_rows = [[hdr("Comparison"), hdr("Accuracy gap, pp [95% CI]"), hdr("Macro F1 gap, pp [95% CI]"), hdr("McNemar p"), hdr("Only first / only second correct")]]
+        for pr in stats.get("pairwise", []):
+            a_lbl, b_lbl = MODEL_KEYS.get(pr["a"], pr["a"]), MODEL_KEYS.get(pr["b"], pr["b"])
+            ad, fd, mc = pr["accuracy_diff"], pr["macro_f1_diff"], pr["mcnemar"]
+            pair_rows.append([
+                cell(f"{a_lbl} vs {b_lbl}"),
+                cell(f"{ad['value'] * 100:+.2f} [{ad['ci'][0] * 100:+.2f}, {ad['ci'][1] * 100:+.2f}]"),
+                cell(f"{fd['value'] * 100:+.2f} [{fd['ci'][0] * 100:+.2f}, {fd['ci'][1] * 100:+.2f}]"),
+                cell(f"{float(mc['p_value']):.4f}"),
+                cell(f"{mc['a_only_correct']} / {mc['b_only_correct']}"),
+            ])
+        pair_table = make_table(pair_rows, [1.75 * inch, 1.6 * inch, 1.6 * inch, 0.8 * inch, usable_width - 5.75 * inch])
+        story.append(KeepTogether([pair_table, Paragraph(f"{tl['pair']}. Paired comparisons on identical test reviews.", s_caption)]))
+
+        story.append(Paragraph("2.2 Ranking Quality, Calibration, and Errors", s_h2))
+        d_stats = stats["models"].get("distilbert", {})
+        story.append(
+            Paragraph(
+                f"{tl['rel']} adds ROC-AUC, Brier score, and expected calibration error (ECE, 10 confidence bins) alongside the error counts at a 0.5 threshold. "
+                f"Lower Brier and ECE mean the predicted probabilities track observed accuracy more closely. "
+                f"DistilBERT: ROC-AUC {d_stats.get('roc_auc', {}).get('value', float('nan')):.3f}, Brier {d_stats.get('brier', float('nan')):.3f}, ECE {d_stats.get('ece', float('nan')):.3f}.",
+                s_body,
             )
         )
-        story.append(KeepTogether([cls_table, Paragraph("Table III. Per-class precision, recall, F1, and support for heuristic baselines.", s_caption)]))
-        fig2_img = Image("class_metrics_chart.png", width=5.6 * inch, height=2.41 * inch)
-        story.append(KeepTogether([fig2_img, Paragraph("Fig. 2. Per-class metric comparison across Negative and Positive review splits.", s_caption)]))
+        rel_rows = [[hdr("Model"), hdr("ROC-AUC [95% CI]"), hdr("Brier"), hdr("ECE"), hdr("False positives"), hdr("False negatives")]]
+        for key in ("lr", "nb", "distilbert"):
+            m = stats["models"].get(key)
+            if not m:
+                continue
+            auc = m.get("roc_auc", {})
+            rel_rows.append([
+                cell(MODEL_KEYS[key], key == "distilbert"),
+                cell(f"{auc.get('value', float('nan')):.3f} [{auc.get('ci', [float('nan')] * 2)[0]:.3f}, {auc.get('ci', [float('nan')] * 2)[1]:.3f}]", key == "distilbert"),
+                cell(f"{m.get('brier', float('nan')):.3f}", key == "distilbert"),
+                cell(f"{m.get('ece', float('nan')):.3f}", key == "distilbert"),
+                cell(str(m["confusion"]["fp"]), key == "distilbert"),
+                cell(str(m["confusion"]["fn"]), key == "distilbert"),
+            ])
+        rel_table = make_table(rel_rows, [1.4 * inch, 1.7 * inch, 0.8 * inch, 0.8 * inch, 1.1 * inch, usable_width - 5.8 * inch])
+        story.append(KeepTogether([rel_table, Paragraph(f"{tl['rel']}. ROC-AUC, calibration, and error counts (positive class = positive review).", s_caption)]))
+    else:
+        story.append(Paragraph("2.1 Significance", s_h2))
+        z_lr, p_lr = calc_two_proportion_ztest(t_acc_f, lr_acc_f, n_test, n_test)
+        z_nb, p_nb = calc_two_proportion_ztest(t_acc_f, nb_acc_f, n_test, n_test)
+        story.append(
+            Paragraph(
+                f"Without per-review predictions, accuracy gaps use an independent two-proportion z-test, which ignores that the models scored the same reviews "
+                f"and is therefore conservative. Versus TF-IDF + LR: z = {z_lr:.2f} ({_format_pvalue(p_lr)}); versus Multinomial NB: z = {z_nb:.2f} ({_format_pvalue(p_nb)}). "
+                f"Run <font face='Courier'>src/evaluation_stats.py</font> for paired tests.",
+                s_body,
+            )
+        )
 
-    # Section 3: LDA Topic Discovery
-    story.append(Paragraph("3. Unsupervised Complaint Topic Discovery (LDA)", s_h1))
+    if has_per_class:
+        lr0, lr1 = baseline_metrics["lr_report"]["0"], baseline_metrics["lr_report"]["1"]
+        nb0, nb1 = baseline_metrics["nb_report"]["0"], baseline_metrics["nb_report"]["1"]
+        story.append(Paragraph("2.3 Baseline Class-Level Behavior" if stats else "2.2 Baseline Class-Level Behavior", s_h2))
+        story.append(
+            Paragraph(
+                f"TF-IDF + LR recalls {float(lr0['recall']):.3f} of negative and {float(lr1['recall']):.3f} of positive reviews. "
+                f"Multinomial NB recalls {float(nb0['recall']):.3f} of negative and {float(nb1['recall']):.3f} of positive reviews, "
+                f"with precision {float(nb0['precision']):.3f} (negative) and {float(nb1['precision']):.3f} (positive). "
+                f"{tl['cls']} and Fig. 2 give the full breakdown.",
+                s_body,
+            )
+        )
+        cls_rows = [[hdr("Model"), hdr("Class"), hdr("Precision"), hdr("Recall"), hdr("F1"), hdr("Support")]]
+        for name, c0, c1 in (("TF-IDF + LR", lr0, lr1), ("Multinomial NB", nb0, nb1)):
+            for label, c in (("0 (negative)", c0), ("1 (positive)", c1)):
+                cls_rows.append([cell(name), cell(label), cell(f"{float(c['precision']):.3f}"), cell(f"{float(c['recall']):.3f}"), cell(f"{float(c['f1-score']):.3f}"), cell(f"{int(c['support'])}")])
+        cls_table = make_table(cls_rows, [1.5 * inch, 1.2 * inch, 1.1 * inch, 1.1 * inch, 1.1 * inch, usable_width - 6.0 * inch], center_from=2)
+        story.append(KeepTogether([cls_table, Paragraph(f"{tl['cls']}. Per-class precision, recall, F1, and support for the baselines.", s_caption)]))
+        fig2_img = Image("class_metrics_chart.png", width=4.9 * inch, height=2.11 * inch)
+        story.append(KeepTogether([fig2_img, Paragraph("Fig. 2. Per-class metrics for the baselines.", s_caption)]))
+
+    # Section 3
+    story.append(Paragraph("3. Complaint Topics (LDA)", s_h1))
     story.append(
         Paragraph(
-            f"LDA (k={len(lda_topics)} components, online variational Bayes) was fit on negative reviews from the training split "
-            f"(<font face='Courier'>label == 0</font>) to surface recurring complaint themes without manual tagging.",
+            f"LDA with k={len(lda_topics)} components was fit on negative training reviews (<font face='Courier'>label == 0</font>). "
+            f"{tl['lda']} lists the ten highest-weight terms per topic. Topics are unlabeled model output; reading them as themes is a manual judgment.",
             s_body,
         )
     )
-    topic_rows = [[Paragraph("Topic", s_cell_hdr), Paragraph("Top 10 Weighted Terms", s_cell_hdr)]]
+    topic_rows = [[hdr("Topic"), hdr("Top 10 terms")]]
     for topic_id in sorted(lda_topics.keys()):
-        terms_escaped = escape(str(lda_topics[topic_id]), quote=False)
-        topic_rows.append([Paragraph(f"Topic {topic_id + 1}", s_cell), Paragraph(terms_escaped, s_cell)])
-
-    topic_table = Table(topic_rows, colWidths=[0.95 * inch, usable_width - 0.95 * inch])
-    topic_table.setStyle(
-        TableStyle(
-            [
-                ("BACKGROUND", (0, 0), (-1, 0), NAVY),
-                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, ALT_ROW]),
-                ("BOX", (0, 0), (-1, -1), 0.75, BORDER),
-                ("INNERGRID", (0, 0), (-1, -1), 0.4, BORDER),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ]
-        )
-    )
-    table_num_lda = "Table IV" if has_per_class else "Table III"
-    story.append(KeepTogether([topic_table, Paragraph(f"{table_num_lda}. Top terms extracted via LDA on negative training reviews (k={len(lda_topics)}).", s_caption)]))
+        topic_rows.append([cell(f"Topic {topic_id + 1}"), cell(escape(str(lda_topics[topic_id]), quote=False))])
+    topic_table = make_table(topic_rows, [0.95 * inch, usable_width - 0.95 * inch], center_from=2)
+    story.append(KeepTogether([topic_table, Paragraph(f"{tl['lda']}. Top terms per LDA topic (k={len(lda_topics)}).", s_caption)]))
 
     all_topic_tokens = " ".join(lda_topics.values()).split()
-    contraction_artifacts = [tok for tok in ("dont", "isnt", "does", "didnt", "cant") if tok in all_topic_tokens]
-    artifact_note = (
-        f" Additionally, apostrophe stripping in <font face='Courier'>clean_text</font> produces contraction fragments "
-        f"({', '.join(contraction_artifacts)}) that bypass standard English stop-word filtering; expanding contractions before "
-        f"punctuation removal would tighten topic coherence."
-        if contraction_artifacts
-        else ""
-    )
-    story.append(
-        Paragraph(
-            "The extracted clusters separate product categories and failure modes—such as video games/discs, music albums/CDs, "
-            "books/movies, general product value, and hardware/connector defects (e.g., switch, disk, connector, laptop)."
-            + artifact_note,
-            s_body,
+    leftovers = [tok for tok in ("dont", "doesnt", "didnt", "isnt", "cant", "wont", "im", "ive") if tok in all_topic_tokens]
+    if leftovers:
+        story.append(
+            Paragraph(
+                f"Contraction fragments ({', '.join(leftovers)}) still appear in the topic terms, so the stop-word list needs extending.",
+                s_body,
+            )
         )
-    )
 
-    # Section 4: Model QA, Limitations & Recommendations
-    story.append(Paragraph("4. Model QA: Limitations, Risks &amp; Recommendations", s_h1))
+    # Section 4
+    story.append(Paragraph("4. Limitations and Next Steps", s_h1))
+    if f1_entry:
+        width_pp = (f1_entry["ci"][1] - f1_entry["ci"][0]) * 100.0
+        size_item = (
+            f"<b>Sample size:</b> the 95% interval for DistilBERT macro F1 spans {width_pp:.1f} pp at N={n_test:,}. "
+            f"A larger test sample would narrow it; interval width shrinks roughly with the square root of N."
+        )
+        pred_item = (
+            "<b>Calibration estimates are noisy:</b> ECE uses 10 bins and each bin holds few reviews at the confidence extremes, so small ECE differences between models should not be over-read."
+        )
+    else:
+        size_item = f"<b>Sample size:</b> N={n_test:,} test reviews give wide intervals. A larger test sample would narrow them."
+        pred_item = "<b>Missing per-review predictions:</b> ROC-AUC, calibration, and paired tests need <font face='Courier'>test_predictions.json</font>."
+    train_item = (
+        f"<b>Training budget:</b> DistilBERT saw {int(n_train):,} training reviews for {epochs_txt} epochs, with the best epoch picked on {int(n_val):,} validation reviews. "
+        f"No learning-rate or sequence-length search was run."
+        if _is_valid_number(n_train) and _is_valid_number(n_val)
+        else "<b>Training budget:</b> no learning-rate or sequence-length search was run."
+    )
     qa_items = [
-        f"<b>Subsample Variance (N={n_test}):</b> Test metrics carry ~&plusmn;3–5% 95% confidence intervals due to the 2,000-train / {n_test}-test subsample. Scale evaluation to &ge;10,000 test reviews before production SLAs.",
-        "<b>Missing Per-Sample Predictions &amp; Calibration:</b> Because raw test probabilities are not logged, ROC-AUC, Brier score / reliability calibration, and exact paired McNemar tests cannot be computed from current JSON artifacts.",
-        "<b>Single-Epoch Fine-Tuning:</b> DistilBERT was trained for 1 epoch without a dedicated validation split or hyperparameter sweep; early stopping on a 3-way train/val/test split is recommended.",
-        f"<b>Static Topic Count (k={len(lda_topics)}):</b> Topic count was fixed rather than selected via C_v coherence or perplexity curves, and <font face='Courier'>clean_text</font> strips contractions and negations alongside stop words.",
-        f"<b>Latency vs. Accuracy Trade-Off:</b> DistilBERT inference ({kpi_4_val}) requires GPU/accelerator batching for high-throughput triage, whereas TF-IDF+LR runs in sub-millisecond CPU time and can serve as a low-latency confidence-gated fallback.",
+        size_item,
+        pred_item,
+        train_item,
+        f"<b>Topic count:</b> k={len(lda_topics)} was fixed, not chosen by coherence or perplexity.",
+        "<b>Scope:</b> one platform, binary labels, and no per-category or domain-shift evaluation.",
+        f"<b>Latency:</b> DistilBERT scored {kpi_4_val} on CPU; TF-IDF + LR runs in sub-millisecond time and can serve as a fast first pass.",
     ]
     for item in qa_items:
         story.append(Paragraph(f"&bull; &nbsp; {item}", s_bullet))
 
-    # Section 5: References
     story.append(Paragraph("5. References", s_h1))
     refs = [
         "[1] V. Sanh, L. Debut, J. Chaumond, and T. Wolf, \"DistilBERT, a distilled version of BERT: smaller, faster, cheaper and lighter,\" <i>arXiv:1910.01108</i>, 2019.",
         "[2] A. Vaswani et al., \"Attention is all you need,\" in <i>Advances in Neural Information Processing Systems (NeurIPS)</i>, 2017.",
-        "[3] D. M. Blei, A. Y. Ng, and M. I. Jordan, \"Latent Dirichlet Allocation,\" <i>Journal of Machine Learning Research</i>, vol. 3, pp. 993–1022, 2003.",
-        "[4] F. Pedregosa et al., \"Scikit-learn: Machine Learning in Python,\" <i>Journal of Machine Learning Research</i>, vol. 12, pp. 2825–2830, 2011.",
+        "[3] D. M. Blei, A. Y. Ng, and M. I. Jordan, \"Latent Dirichlet Allocation,\" <i>Journal of Machine Learning Research</i>, vol. 3, pp. 993-1022, 2003.",
+        "[4] F. Pedregosa et al., \"Scikit-learn: Machine Learning in Python,\" <i>Journal of Machine Learning Research</i>, vol. 12, pp. 2825-2830, 2011.",
+        "[5] Q. McNemar, \"Note on the sampling error of the difference between correlated proportions or percentages,\" <i>Psychometrika</i>, vol. 12, pp. 153-157, 1947.",
+        "[6] B. Efron and R. J. Tibshirani, <i>An Introduction to the Bootstrap</i>, Chapman and Hall, 1993.",
     ]
     for ref in refs:
         story.append(Paragraph(ref, s_ref))

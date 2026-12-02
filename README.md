@@ -3,44 +3,50 @@
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://ecommerce-sentiment-triage.streamlit.app/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/GaneshArwan/nlp_sentiment_analysis/blob/main/notebooks/nlp_sentiment_pipeline.ipynb)
 
-Benchmarking TF-IDF linear and probabilistic baselines against fine-tuned DistilBERT (`distilbert-base-uncased`) on Amazon product reviews, paired with Latent Dirichlet Allocation (LDA) topic extraction on negative reviews for automated complaint triage.
+Benchmarking TF-IDF linear and probabilistic baselines against fine-tuned DistilBERT (`distilbert-base-uncased`) on Amazon product reviews, paired with Latent Dirichlet Allocation (LDA) topic discovery on negative reviews and a live Streamlit dashboard.
 
 ## Problem & Motivation
 
-Bag-of-words models miss negation, multi-word sentiment reversals, and sarcasm in product feedback. At the same time, knowing a review is negative does not route it to the right team. This pipeline separates those two steps:
+Bag-of-words models lose context on negation and multi-word sentiment reversals unless negation terms and bigrams are preserved explicitly. Separately, knowing a review is negative does not tell a product or support team what broke. This pipeline splits the problem into:
 
-1. **Sentiment classification** compares TF-IDF + Logistic Regression and Multinomial Naive Bayes against fine-tuned DistilBERT on held-out reviews.
-2. **Complaint clustering** fits 5-topic LDA on negative training reviews to group recurring product and hardware defects.
+1. **Sentiment classification** — compares TF-IDF (`ngram_range=(1, 2)`, negation words retained) + Logistic Regression and Multinomial Naive Bayes against fine-tuned DistilBERT (`epochs=3`, selected on a disjoint validation split).
+2. **Complaint topic discovery** — fits 5-topic LDA on negative training reviews (`label == 0`), filtering contraction fragments (`dont`, `isnt`, `does`) left by apostrophe stripping.
 
 ## Dataset
 
 - **Source:** HuggingFace Hub (`fancyzhx/amazon_polarity`, seed `42`)
-- **Sampled split (`DataConfig` defaults):** `2,000` training reviews and `400` test reviews (`203` positive / `50.75%`, `197` negative / `49.25%`)
-- **Text cleaning (`src/data_loader.py`):** Strips HTML tags, removes digits and punctuation, lowercases, and collapses extra whitespace.
+- **Disjoint splits (`DataConfig` defaults):**
+  - Training: `2,000` reviews
+  - Validation: `500` reviews (drawn from shuffled train rows after the first `2,000` — zero overlap)
+  - Held-out test: `2,000` reviews (`1,018` positive / `50.90%`, `982` negative / `49.10%`), touched once after model selection
+- **Text cleaning (`src/data_loader.py`):** Strips HTML tags, removes digits and punctuation, lowercases, and collapses whitespace.
 
-## Results Summary (`N=400` Test Split)
+## Results Summary (`N=2,000` Held-Out Test Split)
 
-| Model | Precision (Macro) | Recall (Macro) | F1-Score (Macro) | Accuracy |
-|---|---|---|---|---|
-| TF-IDF + Logistic Regression | `0.813 ± 0.047` | `0.813 ± 0.047` | `0.812 ± 0.047` | `0.813 ± 0.038` |
-| TF-IDF + Multinomial Naive Bayes | `0.793 ± 0.049` | `0.793 ± 0.049` | `0.792 ± 0.049` | `0.793 ± 0.040` |
-| **DistilBERT (`distilbert-base-uncased`)** | **`0.895 ± 0.037`** | **`0.895 ± 0.037`** | **`0.895 ± 0.037`** | **`0.895 ± 0.030`** |
+All models scored the exact same `2,000` test reviews. Confidence intervals come from `2,000` paired bootstrap resamples (`500` for ROC-AUC), and model pairs are tested with McNemar's exact test (`evaluation_stats.json`).
 
-*Note: Accuracy 95% CIs use binomial standard error; composite Precision, Recall, and F1 CIs apply a conservative variance inflation factor (`VIF = 1.5`) because per-sample test predictions are not persisted.*
+| Model | Accuracy `[95% CI]` | Macro F1 `[95% CI]` | ROC-AUC `[95% CI]` | Brier | ECE |
+|---|---|---|---|---|---|
+| TF-IDF + Logistic Regression | `0.811 [0.793, 0.828]` | `0.811 [0.793, 0.828]` | `0.886 [0.871, 0.900]` | `0.164` | `0.159` |
+| TF-IDF + Multinomial Naive Bayes | `0.797 [0.778, 0.813]` | `0.796 [0.778, 0.813]` | `0.876 [0.862, 0.891]` | `0.166` | `0.141` |
+| **DistilBERT (`distilbert-base-uncased`)** | **`0.881 [0.867, 0.895]`** | **`0.881 [0.866, 0.895]`** | **`0.953 [0.944, 0.962]`** | **`0.097`** | **`0.082`** |
 
 ![Model Evaluation Comparison](accuracy_chart.png)
 
 ### Key Analytical Findings
 
-1. **Significant error reduction:** DistilBERT improved macro F1 by **+8.25 percentage points** (`0.812` to `0.895`) and cut classification error rate by **44.0%** (`18.8%` to `10.5%`, independent two-proportion `z = 3.30, p = 0.0010`) over TF-IDF + Logistic Regression, and by **49.4%** (`z = 3.99, p < 0.0001`) over Multinomial Naive Bayes.
-2. **Per-class baseline skew:** TF-IDF + Logistic Regression stayed balanced (`0.817` negative recall vs. `0.808` positive recall), while Multinomial Naive Bayes showed higher negative recall (`0.807`) with lower negative precision (`0.779`).
-3. **Negative-review themes (`k=5` LDA):** Extracted topics separate video games/discs, music CDs/albums, books/movies, general product value, and hardware/connector defects (`switch`, `disk`, `broke`, `connector`, `laptop`).
+1. **Paired significance over baselines:** DistilBERT improved accuracy and macro F1 by **+7.05 percentage points** (`95% CI [+5.25, +8.85] pp`) over TF-IDF + Logistic Regression, reducing error rate by **37.3%** (`18.9%` to `11.85%`; McNemar exact `p < 0.0001`, `243` vs. `102` discordant wins), and by **+8.50 pp** (`p < 0.0001`, `271` vs. `101`) over Multinomial Naive Bayes.
+2. **Ranking & calibration:** DistilBERT reaches `0.953` ROC-AUC and `0.097` Brier score, though 1,741 of 2,000 predictions fall into the `[0.95, 1.0]` confidence bin (`98.8%` mean confidence vs. `93.1%` observed accuracy), showing mild multi-epoch overconfidence (`ECE = 0.082`).
+3. **Fairer baseline features:** Retaining negation terms (`not`, `no`, `never`, `but`) and bigrams kept TF-IDF + Logistic Regression balanced across classes (`0.808` negative recall vs. `0.814` positive recall) and statistically ahead of Multinomial Naive Bayes (`+1.45 pp`, McNemar `p = 0.0447`).
+4. **Negative-review topics (`k=5` LDA):** Filtering contraction fragments removed tokens like `dont` and `isnt`, surfacing hardware/lighting (`light`, `lamp`, `bulb`), furniture (`bed`, `leg`), film (`movie`, `film`, `actors`), and books (`book`, `read`).
 
 ![Heuristic Baseline Class-Level Breakdown](class_metrics_chart.png)
 
 ## Quick Start
 
 **Live Dashboard:** [https://ecommerce-sentiment-triage.streamlit.app/](https://ecommerce-sentiment-triage.streamlit.app/)
+
+The dashboard includes interactive Altair CI charts, paired McNemar & calibration diagnostics, LDA topic tags, downloadable `report.pdf`, and live review scoring powered by a NumPy-only TF-IDF + Logistic Regression scorer (`src/lr_inference.py`, `lr_model.json`).
 
 ### 1. Run the Dashboard Locally (Lightweight)
 
@@ -56,14 +62,15 @@ docker build -t nlp-sentiment-dashboard .
 docker run -p 8501:8501 nlp-sentiment-dashboard
 ```
 
-### 3. Re-Run Full Training & Report Generation (Local or Google Colab)
+### 3. Re-Run Full Training, Paired Stats & Report Generation (Local or Google Colab)
 
-Training dependencies (`torch`, `transformers`, `datasets`, `scikit-learn`, `reportlab`) are separated into `requirements-pipeline.txt` so dashboard deployments stay fast.
+Training dependencies (`torch`, `transformers`, `datasets`, `scikit-learn`, `scipy`, `reportlab`) are separated into `requirements-pipeline.txt` so dashboard deployments stay small.
 
 ```bash
 pip install -r requirements-pipeline.txt
 python src/baseline_models.py
 python src/transformer_finetune.py
+python src/evaluation_stats.py
 python src/report_generator.py
 ```
 
@@ -80,30 +87,36 @@ bandit -r src/ app.py -ll
 
 ```text
 .
-├── app.py                              # Streamlit evaluation dashboard
+├── app.py                              # Streamlit dashboard (Results, Reliability, Topics, Try it, Method)
+├── .streamlit/config.toml              # Light theme matching report palette
 ├── requirements.txt                    # Lightweight runtime deps (Streamlit Cloud & Docker)
-├── requirements-pipeline.txt           # Full training, PDF report, and ML deps
+├── requirements-pipeline.txt           # Full training, stats, and PDF report deps
 ├── Dockerfile                          # Non-root container for Streamlit dashboard
 ├── notebooks/
 │   └── nlp_sentiment_pipeline.ipynb    # Reproducible Google Colab pipeline notebook
 ├── src/
-│   ├── data_loader.py                  # HuggingFace subset loader + Pydantic DataConfig
-│   ├── baseline_models.py              # TF-IDF + LR/NB classifiers + LDA topic model
-│   ├── transformer_finetune.py         # DistilBERT Trainer pipeline (safetensors, seeded)
+│   ├── data_loader.py                  # Disjoint train/val/test HuggingFace loader + DataConfig
+│   ├── baseline_models.py              # Negation-aware TF-IDF + LR/NB, LDA, lr_model.json export
+│   ├── transformer_finetune.py         # 3-epoch DistilBERT Trainer (val selection, single test pass)
+│   ├── evaluation_stats.py             # Paired bootstrap CIs, Wilson CI, McNemar, ROC-AUC, Brier, ECE
+│   ├── lr_inference.py                 # NumPy-only scorer for live dashboard inference
 │   └── report_generator.py             # Dynamic 3-page Model QA PDF & chart generator
 ├── tests/
-│   └── test_pipeline.py                # 62 offline deterministic pytest unit tests
+│   └── test_pipeline.py                # 92 offline deterministic pytest unit tests
 ├── baseline_metrics.json               # Saved baseline & per-class evaluation metrics
 ├── transformer_metrics.json            # Saved DistilBERT evaluation metrics
+├── test_predictions.json               # Persisted test probabilities (lr, nb, distilbert)
+├── evaluation_stats.json               # Paired bootstrap CIs, McNemar, calibration, confusion counts
+├── lr_model.json                       # Exported TF-IDF + LR weights for dependency-light scoring
 ├── lda_topics.json                     # Extracted LDA negative-review topic terms
 ├── accuracy_chart.png                  # Overall model comparison chart (300 DPI)
 ├── class_metrics_chart.png             # Baseline per-class P/R/F1 breakdown chart
-└── report.pdf                          # 3-page Data Science & Model QA PDF report
+└── report.pdf                          # 3-page Model QA PDF report
 ```
 
 ## Limitations & Next Steps
 
-- **Sample size (`N=400` test):** Current 95% CIs span `±3–4.9%`; evaluate on `>=10,000` held-out reviews before setting production SLAs.
-- **Unpersisted predictions:** Storing raw test probabilities would enable ROC-AUC, Brier calibration curves, and paired McNemar testing.
-- **Single-epoch training & fixed `k=5`:** Adding a validation split with early stopping and tuning LDA topic count via coherence scores would tighten both models.
-- **Contraction stripping:** `clean_text` removes apostrophes before stop-word filtering, leaving fragments (`dont`, `isnt`, `does`) in LDA topics; expanding contractions prior to tokenization fixes this.
+- **Sample size (`N=2,000` test):** 95% intervals span `~2.9–3.5 pp`; scaling evaluation to `>=10,000` reviews shrinks uncertainty further.
+- **Calibration:** DistilBERT probabilities are slightly overconfident in the `[0.95, 1.0]` bin (`ECE = 0.082`); temperature scaling on the validation split would calibrate probabilities without changing accuracy.
+- **Fixed `k=5` LDA & single domain:** Topic count was not tuned via coherence curves, and domain shift outside Amazon product reviews is untested.
+- **Inference trade-off:** Live scoring in `app.py` uses TF-IDF + LR so the free-tier container avoids installing PyTorch; DistilBERT scored `45.6 rev/s` on CPU in batch evaluation.

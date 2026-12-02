@@ -1,17 +1,43 @@
-import torch
 import json
-from typing import Dict, Any
-from transformers import AutoTokenizer, AutoModelForSequenceClassification, Trainer, TrainingArguments
-from pydantic import BaseModel, Field
+from typing import Any, Dict, Tuple
 
-from data_loader import load_amazon_subset, DataConfig
-import evaluate
+import numpy as np
+from pydantic import BaseModel, Field
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+from transformers import AutoModelForSequenceClassification, AutoTokenizer, Trainer, TrainingArguments
+
+from data_loader import DataConfig, load_amazon_subset
+from evaluation_stats import save_model_predictions
+
 
 class TransformerConfig(BaseModel):
     model_name: str = Field(default="distilbert-base-uncased", min_length=1)
-    epochs: int = Field(default=1, gt=0)
+    epochs: int = Field(default=3, gt=0)
     batch_size: int = Field(default=8, gt=0)
     seed: int = Field(default=42, ge=0)
+
+
+def compute_metrics(eval_pred: Any) -> Dict[str, float]:
+    """Accuracy and macro-averaged precision, recall, and F1 for a Trainer evaluation."""
+    logits, labels = eval_pred
+    predictions = np.argmax(logits, axis=-1)
+    precision, recall, f1, _ = precision_recall_fscore_support(
+        labels, predictions, average="macro", zero_division=0
+    )
+    return {
+        "accuracy": float(accuracy_score(labels, predictions)),
+        "precision": float(precision),
+        "recall": float(recall),
+        "f1": float(f1),
+    }
+
+
+def softmax_positive(logits: np.ndarray) -> np.ndarray:
+    """Probability of the positive class from two-class logits."""
+    shifted = logits - logits.max(axis=-1, keepdims=True)
+    exp = np.exp(shifted)
+    return (exp[:, 1] / exp.sum(axis=-1)).astype(float)
+
 
 def finetune_transformer(data: Dict[str, Any], config: TransformerConfig) -> None:
     print(f"Fine-tuning {config.model_name}...")
@@ -22,33 +48,13 @@ def finetune_transformer(data: Dict[str, Any], config: TransformerConfig) -> Non
         revision="main",
         use_safetensors=True,
     )  # nosec B615
-    
+
     def tokenize_function(examples: Dict[str, Any]) -> Any:
         return tokenizer(examples["cleaned_text"], padding="max_length", truncation=True, max_length=128)
 
     tokenized_train = data['train'].map(tokenize_function, batched=True)
+    tokenized_val = data['validation'].map(tokenize_function, batched=True)
     tokenized_test = data['test'].map(tokenize_function, batched=True)
-
-    metric_acc = evaluate.load("accuracy")
-    metric_p = evaluate.load("precision")
-    metric_r = evaluate.load("recall")
-    metric_f1 = evaluate.load("f1")
-
-    def compute_metrics(eval_pred: Any) -> Dict[str, float]:
-        logits, labels = eval_pred
-        predictions = torch.argmax(torch.tensor(logits), dim=-1)
-        
-        acc = metric_acc.compute(predictions=predictions, references=labels)["accuracy"]
-        prec = metric_p.compute(predictions=predictions, references=labels, average="macro")["precision"]
-        rec = metric_r.compute(predictions=predictions, references=labels, average="macro")["recall"]
-        f1 = metric_f1.compute(predictions=predictions, references=labels, average="macro")["f1"]
-        
-        return {
-            "accuracy": acc,
-            "precision": prec,
-            "recall": rec,
-            "f1": f1
-        }
 
     training_args = TrainingArguments(
         output_dir="./results",
@@ -60,29 +66,41 @@ def finetune_transformer(data: Dict[str, Any], config: TransformerConfig) -> Non
         seed=config.seed,
         eval_strategy="epoch",
         save_strategy="epoch",
-        load_best_model_at_end=True
+        save_total_limit=1,
+        load_best_model_at_end=True,
+        metric_for_best_model="f1",
+        report_to="none",
     )
 
     trainer = Trainer(
         model=model,
         args=training_args,
         train_dataset=tokenized_train,
-        eval_dataset=tokenized_test,
+        eval_dataset=tokenized_val,
         compute_metrics=compute_metrics,
     )
 
     trainer.train()
-    
-    eval_results = trainer.evaluate()
+
+    # The test split is touched once, after model selection on the validation split.
+    output = trainer.predict(tokenized_test)
+    eval_results: Dict[str, Any] = {k.replace("test_", "eval_", 1): v for k, v in output.metrics.items()}
+    eval_results["epoch"] = float(config.epochs)
+    eval_results["n_train"] = len(tokenized_train)
+    eval_results["n_validation"] = len(tokenized_val)
+    eval_results["n_test"] = len(tokenized_test)
     print(f"Transformer Eval Results: {eval_results}")
-    
+
     with open('transformer_metrics.json', 'w') as f:
         json.dump(eval_results, f, indent=4)
+
+    save_model_predictions('distilbert', data['test']['label'], softmax_positive(np.asarray(output.predictions)))
+
 
 if __name__ == "__main__":
     data_config = DataConfig()
     dataset = load_amazon_subset(data_config)
     trans_config = TransformerConfig()
-    
+
     finetune_transformer(dataset, trans_config)
     print("Transformer fine-tuning complete and metrics saved.")
